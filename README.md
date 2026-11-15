@@ -29,6 +29,7 @@ Play audio directly from a YouTube URL <br/>
 Online song search with suggestions <br/>
 Offline listening support <br/>
 Import & export your data and never lose it <br/>
+Optional local-network sync between your devices <br/>
 Add custom playlists with link <br/>
 Listening Recaps <br/>
 Spotify playlist import <br/>
@@ -53,6 +54,16 @@ Material UI & accent colors & dynamic colors (Android 12+) <br/>
 | ![Screenshot 1](https://raw.githubusercontent.com/gokadzev/Musify/master/fastlane/metadata/android/en-US/images/phoneScreenshots/01.jpg) | ![Screenshot 2](https://raw.githubusercontent.com/gokadzev/Musify/master/fastlane/metadata/android/en-US/images/phoneScreenshots/02.jpg) | ![Screenshot 3](https://raw.githubusercontent.com/gokadzev/Musify/master/fastlane/metadata/android/en-US/images/phoneScreenshots/03.jpg) | ![Screenshot 4](https://raw.githubusercontent.com/gokadzev/Musify/master/fastlane/metadata/android/en-US/images/phoneScreenshots/04.jpg) |
 |----------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------|
 
+---
+
+## Supported platforms
+
+| Platform | Status |
+|----------|--------|
+| Android  | ✅ Supported |
+| Linux    | ✅  Supported |
+| Windows    | ✅  Supported |
+| IOS    | ❌ Unsupported |
 
 ---
 

@@ -27,29 +27,38 @@ import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
-import 'package:hive_flutter/hive_flutter.dart';
+import 'package:hive_ce_flutter/hive_flutter.dart';
+import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:musify/extensions/l10n.dart';
 import 'package:musify/localization/app_localizations.dart';
+import 'package:musify/screens/local_sync_page.dart';
 import 'package:musify/services/audio_service.dart';
 import 'package:musify/services/data_manager.dart';
+import 'package:musify/services/desktop_media_artwork.dart';
 import 'package:musify/services/io_service.dart';
+import 'package:musify/services/linux_media_controls.dart';
 import 'package:musify/services/listening_stats_service.dart';
+import 'package:musify/services/local_sync_service.dart';
 import 'package:musify/services/logger_service.dart';
 import 'package:musify/services/playlist_sharing.dart';
 import 'package:musify/services/playlists_manager.dart';
 import 'package:musify/services/router_service.dart';
 import 'package:musify/services/settings_manager.dart';
 import 'package:musify/services/update_manager.dart';
+import 'package:musify/services/windows_media_controls.dart';
 import 'package:musify/theme/app_themes.dart';
 import 'package:musify/utilities/flutter_toast.dart';
 import 'package:musify/utilities/language_utils.dart';
+import 'package:musify/utilities/platform_utils.dart';
 import 'package:musify/utilities/playlist_utils.dart';
 import 'package:musify/utilities/sharing_intent.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 
 late MusifyAudioHandler audioHandler;
+LinuxMediaControls? linuxMediaControls;
+WindowsMediaControls? windowsMediaControls;
 StreamSubscription<String?>? sharingIntentSubscription;
 StreamSubscription<Uri?>? appLinksSubscription;
 
@@ -117,7 +126,9 @@ class _MusifyState extends State<Musify> with WidgetsBindingObserver {
 
     WidgetsBinding.instance.addObserver(this);
 
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (isMobilePlatform) {
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
 
     final platformDispatcher = PlatformDispatcher.instance;
 
@@ -131,25 +142,30 @@ class _MusifyState extends State<Musify> with WidgetsBindingObserver {
     };
 
     offlineMode.addListener(_onOfflineModeChanged);
-
-    sharingIntentSubscription = ReceiveSharingIntent.getTextStream().listen(
-      (String? value) async {
-        await consumeYoutubeSharedTextIntent(
-          value,
-          audioHandler: audioHandler,
-          onError: (error, stackTrace) {
-            logger.log(
-              'Error while playing shared song:',
-              error: error,
-              stackTrace: stackTrace,
-            );
-          },
-        );
-      },
-      onError: (err) {
-        logger.log('getTextStream error:', error: err);
-      },
+    LocalSyncService.instance.incomingPairingRequest.addListener(
+      showIncomingPairingDialog,
     );
+
+    if (isMobilePlatform) {
+      sharingIntentSubscription = ReceiveSharingIntent.getTextStream().listen(
+        (String? value) async {
+          await consumeYoutubeSharedTextIntent(
+            value,
+            audioHandler: audioHandler,
+            onError: (error, stackTrace) {
+              logger.log(
+                'Error while playing shared song:',
+                error: error,
+                stackTrace: stackTrace,
+              );
+            },
+          );
+        },
+        onError: (err) {
+          logger.log('getTextStream error:', error: err);
+        },
+      );
+    }
 
     try {
       LicenseRegistry.addLicense(() async* {
@@ -195,6 +211,9 @@ class _MusifyState extends State<Musify> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(LocalSyncService.instance.syncOnResume());
+    }
     super.didChangeAppLifecycleState(state);
     // Persist listening stats when the app leaves the foreground. This is the
     // reliable moment to snapshot and flush: unlike widget dispose, these
@@ -216,6 +235,12 @@ class _MusifyState extends State<Musify> with WidgetsBindingObserver {
     offlineMode.removeListener(_onOfflineModeChanged);
     PlatformDispatcher.instance.onPlatformBrightnessChanged = null;
 
+    LocalSyncService.instance.incomingPairingRequest.removeListener(
+      showIncomingPairingDialog,
+    );
+    unawaited(LocalSyncService.instance.dispose());
+    unawaited(linuxMediaControls?.dispose());
+    unawaited(windowsMediaControls?.dispose());
     Hive.close();
     unawaited(sharingIntentSubscription?.cancel());
     unawaited(appLinksSubscription?.cancel());
@@ -278,7 +303,11 @@ void main() async {
 
 Future<void> initialisation() async {
   try {
-    await Hive.initFlutter();
+    applicationDirPath =
+        '${(await getApplicationDocumentsDirectory()).path}/Musify';
+    await FilePaths.ensureDirectoriesExist();
+
+    Hive.init(applicationDirPath);
 
     await Future.wait([
       Hive.openBox('settings'),
@@ -287,27 +316,52 @@ Future<void> initialisation() async {
       Hive.openBox('cache'),
     ]);
 
-    audioHandler = await AudioService.init(
-      builder: MusifyAudioHandler.new,
-      config: const AudioServiceConfig(
-        androidNotificationChannelId: 'com.gokadzev.musify',
-        androidNotificationChannelName: 'Musify',
-        androidNotificationIcon: 'drawable/ic_launcher_foreground',
-        androidShowNotificationBadge: true,
-        androidStopForegroundOnPause: false,
-        // Handed to Android Auto on the browsable root. Without the search
-        // flag the car never offers a search box, and without the content
-        // style keys it falls back to an undifferentiated list of everything.
-        androidBrowsableRootExtras: {
-          AndroidContentStyle.supportedKey: true,
-          AndroidContentStyle.browsableHintKey:
-              AndroidContentStyle.gridItemHintValue,
-          AndroidContentStyle.playableHintKey:
-              AndroidContentStyle.listItemHintValue,
-          'android.media.browse.SEARCH_SUPPORTED': true,
-        },
-      ),
-    );
+    // Nothing else removes cache entries nobody asks for again.
+    unawaited(cleanupOldCacheEntries());
+
+    unawaited(() async {
+      try {
+        await LocalSyncService.instance.initialise();
+      } catch (e, stackTrace) {
+        logger.log(
+          'Local sync could not start',
+          error: e,
+          stackTrace: stackTrace,
+        );
+      }
+    }());
+
+    if (isMobilePlatform) {
+      audioHandler = await AudioService.init(
+        builder: MusifyAudioHandler.new,
+        config: const AudioServiceConfig(
+          androidNotificationChannelId: 'com.gokadzev.musify',
+          androidNotificationChannelName: 'Musify',
+          androidNotificationIcon: 'drawable/ic_launcher_foreground',
+          androidShowNotificationBadge: true,
+          androidStopForegroundOnPause: false,
+          // Handed to Android Auto on the browsable root. Without the search
+          // flag the car never offers a search box, and without the content
+          // style keys it falls back to an undifferentiated list of everything.
+          androidBrowsableRootExtras: {
+            AndroidContentStyle.supportedKey: true,
+            AndroidContentStyle.browsableHintKey:
+                AndroidContentStyle.gridItemHintValue,
+            AndroidContentStyle.playableHintKey:
+                AndroidContentStyle.listItemHintValue,
+            'android.media.browse.SEARCH_SUPPORTED': true,
+          },
+        ),
+      );
+    } else {
+      // Use the desktop audio backend without mobile service plugins.
+      JustAudioMediaKit.title = 'Musify';
+      JustAudioMediaKit.ensureInitialized();
+      audioHandler = MusifyAudioHandler();
+    }
+
+    unawaited(initializeWindowsMediaControls());
+    unawaited(initializeLinuxMediaControls());
 
     // Init router
     NavigationManager.instance;
@@ -325,14 +379,85 @@ Future<void> initialisation() async {
     }
 
     if (isFdroidBuild && !offlineMode.value) {
-      await fetchAnnouncementOnly();
+      unawaited(fetchAnnouncementOnly());
     }
   } catch (e, stackTrace) {
     logger.log('Initialization Error', error: e, stackTrace: stackTrace);
   }
+}
 
-  applicationDirPath = (await getApplicationDocumentsDirectory()).path;
-  await FilePaths.ensureDirectoriesExist();
+Future<void> initializeWindowsMediaControls() async {
+  if (defaultTargetPlatform != TargetPlatform.windows) return;
+  final artwork = DesktopMediaArtwork();
+  final controls = WindowsMediaControls(
+    canGoNext: () => audioHandler.canSkipToNext,
+    canGoPrevious: () => audioHandler.hasPrevious,
+    navigationChanges: Listenable.merge([
+      repeatNotifier,
+      playNextSongAutomatically,
+      offlineMode,
+    ]),
+    resolveArtwork: artwork.resolve,
+    onError: (error, stackTrace) => logger.log(
+      'Windows media controls error',
+      error: error,
+      stackTrace: stackTrace,
+    ),
+  );
+  try {
+    await controls.start(audioHandler);
+    windowsMediaControls = controls;
+  } catch (error, stackTrace) {
+    logger.log(
+      'Could not initialize Windows media controls',
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
+}
+
+Future<void> initializeLinuxMediaControls() async {
+  if (defaultTargetPlatform != TargetPlatform.linux) return;
+
+  final artwork = DesktopMediaArtwork();
+  final controls = LinuxMediaControls(
+    handler: audioHandler,
+    skipToNext: () => audioHandler.skipToNext(
+      playWhenReady: audioHandler.shouldContinuePlayback,
+    ),
+    skipToPrevious: () => audioHandler.skipToPrevious(
+      playWhenReady: audioHandler.shouldContinuePlayback,
+    ),
+    resolveArtwork: artwork.resolve,
+    volume: () => audioHandler.volume,
+    volumeStream: audioHandler.volumeStream,
+    setVolume: audioHandler.setVolume,
+    canGoNext: () => audioHandler.canSkipToNext,
+    navigationChanges: Listenable.merge([
+      repeatNotifier,
+      playNextSongAutomatically,
+      offlineMode,
+    ]),
+    canGoPrevious: () => audioHandler.hasPrevious,
+    raise: () =>
+        const MethodChannel('musify/window').invokeMethod<void>('raise'),
+    position: () => audioHandler.currentPositionData.position,
+    onError: (error, stackTrace) => logger.log(
+      'Linux media controls error',
+      error: error,
+      stackTrace: stackTrace,
+    ),
+  );
+  try {
+    await controls.start();
+    linuxMediaControls = controls;
+  } catch (error, stackTrace) {
+    logger.log(
+      'Could not initialize Linux media controls',
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
 }
 
 void handleIncomingLink(Uri? uri) async {

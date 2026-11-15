@@ -125,8 +125,8 @@ class ProxyManager {
     _closeAllProxyResources();
   }
 
-  Future<void> _fetchProxies() async {
-    if (!useProxy.value) return;
+  Future<void> _fetchProxies({bool allowWhenDisabled = false}) async {
+    if (!useProxy.value && !allowWhenDisabled) return;
     final activeFetch = _fetchingProxiesFuture;
     if (activeFetch != null) {
       await activeFetch;
@@ -137,10 +137,11 @@ class ProxyManager {
       _proxiesByCountry.clear();
 
       final fetchTasks = <Future>[]
-        ..add(_fetchProxyScrape())
-        ..add(_fetchGeonode())
-        ..add(_fetchOpenProxyList())
-        ..add(_fetchSpysMe());
+        ..add(_fetchProxyScrape(allowWhenDisabled: allowWhenDisabled))
+        ..add(_fetchGeonode(allowWhenDisabled: allowWhenDisabled))
+        ..add(_fetchOpenProxyList(allowWhenDisabled: allowWhenDisabled))
+        ..add(_fetchSpysMe(allowWhenDisabled: allowWhenDisabled))
+        ..add(_fetchProxifly(allowWhenDisabled: allowWhenDisabled));
       final fetch = Future.wait(fetchTasks);
       _fetchingProxiesFuture = fetch;
       await fetch.whenComplete(() {
@@ -195,12 +196,35 @@ class ProxyManager {
     }
   }
 
+  /// Public IPv4 only: a poisoned list must not point us at LAN or local hosts.
+  static bool _isPublicProxyAddress(String address) {
+    final sep = address.lastIndexOf(':');
+    if (sep <= 0) return false;
+
+    final port = int.tryParse(address.substring(sep + 1));
+    if (port == null || port < 1 || port > 65535) return false;
+
+    final ip = InternetAddress.tryParse(address.substring(0, sep));
+    if (ip == null || ip.type != InternetAddressType.IPv4) return false;
+
+    final b = ip.rawAddress;
+    if (b[0] == 0 || b[0] == 10 || b[0] == 127)
+      return false; // this-net, private, loopback
+    if (b[0] == 169 && b[1] == 254) return false; // link-local
+    if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return false; // private
+    if (b[0] == 192 && b[1] == 168) return false; // private
+    if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return false; // CGNAT
+    if (b[0] >= 224) return false; // multicast and reserved
+    return true;
+  }
+
   void _addProxyCandidate({
     required String source,
     required String address,
     required String country,
     bool? isSsl,
   }) {
+    if (!_isPublicProxyAddress(address)) return;
     if (_isBlockedProxyAddress(address)) return;
 
     final countryProxies = _proxiesByCountry.putIfAbsent(country, () => []);
@@ -305,13 +329,17 @@ class ProxyManager {
   Future<StreamManifest?> _validateProxy(
     ProxyInfo proxy,
     String songId,
-    int timeoutSeconds,
-  ) async {
-    if (!useProxy.value) return null;
+    int timeoutSeconds, {
+    bool allowWhenDisabled = false,
+  }) async {
+    if (!useProxy.value && !allowWhenDisabled) return null;
+    _ProxyResources? resources;
     YoutubeExplode? ytClient;
     try {
-      final res = _ensureProxyResources(proxy, timeoutSeconds: timeoutSeconds);
-      ytClient = YoutubeExplode(httpClient: YoutubeHttpClient(res.ioClient));
+      resources = _createProxyResources(proxy, timeoutSeconds: timeoutSeconds);
+      ytClient = YoutubeExplode(
+        httpClient: YoutubeHttpClient(resources.ioClient),
+      );
       final manifest = await getManifestWithFallback(
         ytClient,
         songId,
@@ -325,7 +353,7 @@ class ProxyManager {
         error: e,
         stackTrace: stackTrace,
       );
-      _discardProxy(proxy, reason: 'validation failed', closeResources: false);
+      _discardProxy(proxy, reason: 'validation failed');
       return null;
     } finally {
       if (ytClient != null) {
@@ -333,6 +361,7 @@ class ProxyManager {
           ytClient.close();
         } catch (_) {}
       }
+      resources?.close();
     }
   }
 
@@ -357,11 +386,19 @@ class ProxyManager {
     }
   }
 
-  Future<ProxyInfo?> _getRandomProxy({String? preferredCountry}) async {
-    if (!useProxy.value) return null;
+  Future<ProxyInfo?> _getRandomProxy({
+    String? preferredCountry,
+    bool allowWhenDisabled = false,
+  }) async {
+    if (!useProxy.value && !allowWhenDisabled) return null;
     try {
-      if (!_hasFetched) await (_fetchingProxiesFuture ?? _fetchProxies());
-      if (_hasFetched && _proxiesByCountry.isEmpty) await _fetchProxies();
+      if (!_hasFetched) {
+        await (_fetchingProxiesFuture ??
+            _fetchProxies(allowWhenDisabled: allowWhenDisabled));
+      }
+      if (_hasFetched && _proxiesByCountry.isEmpty) {
+        await _fetchProxies(allowWhenDisabled: allowWhenDisabled);
+      }
       if (_proxiesByCountry.isEmpty) return null;
 
       ProxyInfo proxy;
@@ -416,17 +453,7 @@ class ProxyManager {
     var res = _proxyResources[key];
     if (res != null) return res;
 
-    final httpClient = HttpClient()
-      ..connectionTimeout = Duration(seconds: timeoutSeconds)
-      ..findProxy = (_) {
-        return 'PROXY ${proxy.address}; DIRECT';
-      }
-      ..badCertificateCallback = (context, _context, ___) {
-        return true;
-      };
-
-    final ioClient = IOClient(httpClient);
-    res = _ProxyResources(httpClient, ioClient);
+    res = _createProxyResources(proxy, timeoutSeconds: timeoutSeconds);
 
     if (_proxyResources.length >= _maxProxyResourcePoolSize) {
       // Skip the entry that backs _sharedYt to avoid closing its IOClient.
@@ -450,6 +477,19 @@ class ProxyManager {
 
     _proxyResources[key] = res;
     return res;
+  }
+
+  _ProxyResources _createProxyResources(
+    ProxyInfo proxy, {
+    required int timeoutSeconds,
+  }) {
+    final httpClient = HttpClient()
+      ..connectionTimeout = Duration(seconds: timeoutSeconds)
+      ..findProxy = (uri) =>
+          uri.scheme == 'https' ? 'PROXY ${proxy.address}' : 'DIRECT';
+
+    final ioClient = IOClient(httpClient);
+    return _ProxyResources(httpClient, ioClient);
   }
 
   void _pruneStaleProxyResources() {
@@ -480,11 +520,7 @@ class ProxyManager {
     }
   }
 
-  void _discardProxy(
-    ProxyInfo proxy, {
-    String? reason,
-    bool closeResources = true,
-  }) {
+  void _discardProxy(ProxyInfo proxy, {String? reason}) {
     final address = proxy.address;
     _blockedProxyAddresses[address] = DateTime.now();
     _enforceBlockedProxiesLimit();
@@ -497,30 +533,13 @@ class ProxyManager {
 
     final resources = _proxyResources.remove(address);
     if (resources != null) {
-      if (closeResources) {
-        try {
-          resources.close();
-        } catch (e, stackTrace) {
-          logger.log(
-            'ProxyManager: Error closing discarded proxy resources',
-            error: e,
-            stackTrace: stackTrace,
-          );
-        }
-      } else {
-        // Let timed-out validation requests unwind before closing the client.
-        unawaited(
-          Future.delayed(const Duration(seconds: 2), () {
-            try {
-              resources.close();
-            } catch (e, stackTrace) {
-              logger.log(
-                'ProxyManager: Error closing discarded proxy resources',
-                error: e,
-                stackTrace: stackTrace,
-              );
-            }
-          }),
+      try {
+        resources.close();
+      } catch (e, stackTrace) {
+        logger.log(
+          'ProxyManager: Error closing discarded proxy resources',
+          error: e,
+          stackTrace: stackTrace,
         );
       }
     }
@@ -558,16 +577,38 @@ class ProxyManager {
     return manifest;
   }
 
-  Future<StreamManifest?> _tryProxies(String songId) async {
-    if (!useProxy.value) return null;
+  /// Attempts proxies without repeating the direct manifest lookup.
+  ///
+  /// Used as a last-resort after normal stream resolution fails, even when
+  /// the user has not enabled routine proxy use.
+  Future<StreamManifest?> getSongManifestViaProxy(String songId) async {
+    if (DateTime.now().difference(_lastFetched).inMinutes >=
+        _proxyRefreshIntervalMinutes) {
+      await _fetchProxies(allowWhenDisabled: true);
+    }
+
+    _maybeCleanupProxies();
+    return _tryProxies(songId, allowWhenDisabled: true);
+  }
+
+  Future<StreamManifest?> _tryProxies(
+    String songId, {
+    bool allowWhenDisabled = false,
+  }) async {
+    if (!useProxy.value && !allowWhenDisabled) return null;
     StreamManifest? manifest;
     var attempts = 0;
     const maxAttempts = 5;
     do {
       if (attempts++ >= maxAttempts) break;
-      final proxy = await _getRandomProxy();
+      final proxy = await _getRandomProxy(allowWhenDisabled: allowWhenDisabled);
       if (proxy == null) break;
-      manifest = await _validateProxy(proxy, songId, 5);
+      manifest = await _validateProxy(
+        proxy,
+        songId,
+        5,
+        allowWhenDisabled: allowWhenDisabled,
+      );
     } while (manifest == null);
     return manifest;
   }
@@ -578,7 +619,9 @@ class ProxyManager {
     Map<String, String>? headers,
     int timeoutSeconds = 10,
   }) async {
-    if (!useProxy.value || _sharedProxyAddress == null) {
+    if (uri.scheme != 'https' ||
+        !useProxy.value ||
+        _sharedProxyAddress == null) {
       return http
           .get(uri, headers: headers)
           .timeout(
@@ -641,18 +684,19 @@ class ProxyManager {
       final proxy = await _getRandomProxy();
       if (proxy == null) break;
 
+      _ProxyResources? resources;
       try {
-        final res = _ensureProxyResources(
+        resources = _createProxyResources(
           proxy,
           timeoutSeconds: timeoutSeconds,
         );
         final ytClient = YoutubeExplode(
-          httpClient: YoutubeHttpClient(res.ioClient),
+          httpClient: YoutubeHttpClient(resources.ioClient),
         );
 
-        _workingProxies.add(proxy);
         return ytClient;
       } catch (e, stackTrace) {
+        resources?.close();
         logger.log(
           'ProxyManager: failed to create proxy youtube client for ${proxy.address}',
           error: e,
@@ -666,8 +710,8 @@ class ProxyManager {
     return null;
   }
 
-  Future<void> _fetchSpysMe() async {
-    if (!useProxy.value) return;
+  Future<void> _fetchSpysMe({bool allowWhenDisabled = false}) async {
+    if (!useProxy.value && !allowWhenDisabled) return;
     try {
       const url = 'https://spys.me/proxy.txt';
       final response = await http
@@ -714,8 +758,8 @@ class ProxyManager {
     );
   }
 
-  Future<void> _fetchProxyScrape() async {
-    if (!useProxy.value) return;
+  Future<void> _fetchProxyScrape({bool allowWhenDisabled = false}) async {
+    if (!useProxy.value && !allowWhenDisabled) return;
     try {
       const url =
           'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=json&protocol=http&ssl=yes';
@@ -757,8 +801,8 @@ class ProxyManager {
     }
   }
 
-  Future<void> _fetchOpenProxyList() async {
-    if (!useProxy.value) return;
+  Future<void> _fetchOpenProxyList({bool allowWhenDisabled = false}) async {
+    if (!useProxy.value && !allowWhenDisabled) return;
     try {
       const url =
           'https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS.txt';
@@ -789,8 +833,8 @@ class ProxyManager {
     }
   }
 
-  Future<void> _fetchGeonode() async {
-    if (!useProxy.value) return;
+  Future<void> _fetchGeonode({bool allowWhenDisabled = false}) async {
+    if (!useProxy.value && !allowWhenDisabled) return;
     try {
       const url =
           'https://proxylist.geonode.com/api/proxy-list?limit=50&page=1&sort_by=lastChecked&sort_type=desc&protocols=http%2Chttps';
@@ -823,6 +867,47 @@ class ProxyManager {
       }
     } catch (e) {
       _logProxyFetchError('geonode', e);
+    }
+  }
+
+  Future<void> _fetchProxifly({bool allowWhenDisabled = false}) async {
+    if (!useProxy.value && !allowWhenDisabled) return;
+    try {
+      const url =
+          'https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt';
+      final response = await http
+          .get(Uri.parse(url))
+          .timeout(
+            const Duration(seconds: _fetchProxyTimeoutSeconds),
+            onTimeout: () => http.Response('', 408),
+          );
+      if (response.statusCode != 200) {
+        _logProxyFetchError('proxifly', 'Status code: ${response.statusCode}');
+        return;
+      }
+
+      for (final line in response.body.split('\n')) {
+        final value = line.trim();
+        if (value.isEmpty) continue;
+        final uri = Uri.tryParse(value);
+        if (uri == null ||
+            uri.scheme != 'http' ||
+            uri.host.isEmpty ||
+            uri.host.contains(':') ||
+            !uri.hasPort ||
+            uri.port < 1 ||
+            uri.port > 65535) {
+          continue;
+        }
+
+        _addProxyCandidate(
+          source: 'proxifly',
+          address: '${uri.host}:${uri.port}',
+          country: 'Unknown',
+        );
+      }
+    } catch (e) {
+      _logProxyFetchError('proxifly', e);
     }
   }
 }

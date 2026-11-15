@@ -26,10 +26,12 @@ import 'package:material_ui/material_ui.dart';
 import 'package:musify/constants/app_constants.dart';
 import 'package:musify/extensions/l10n.dart';
 import 'package:musify/main.dart';
+import 'package:musify/screens/local_sync_page.dart';
 import 'package:musify/screens/search_page.dart';
 import 'package:musify/services/common_services.dart';
 import 'package:musify/services/data_manager.dart';
 import 'package:musify/services/listening_stats_service.dart';
+import 'package:musify/services/local_sync_service.dart';
 import 'package:musify/services/playlist_download_service.dart';
 import 'package:musify/services/playlists_manager.dart';
 import 'package:musify/services/router_service.dart';
@@ -40,6 +42,7 @@ import 'package:musify/theme/app_themes.dart';
 import 'package:musify/utilities/flutter_bottom_sheet.dart';
 import 'package:musify/utilities/flutter_toast.dart';
 import 'package:musify/utilities/language_utils.dart';
+import 'package:musify/utilities/platform_utils.dart';
 import 'package:musify/utilities/url_launcher.dart';
 import 'package:musify/widgets/bottom_sheet_bar.dart';
 import 'package:musify/widgets/confirmation_dialog.dart';
@@ -57,24 +60,34 @@ class SettingsPage extends StatelessWidget {
     final activatedColor = Theme.of(context).colorScheme.secondaryContainer;
     final inactivatedColor = Theme.of(context).colorScheme.surfaceContainerHigh;
 
+    final content = Column(
+      children: <Widget>[
+        _buildPreferencesSection(
+          context,
+          primaryColor,
+          activatedColor,
+          inactivatedColor,
+        ),
+        if (!offlineMode.value) _buildOnlineFeaturesSection(context),
+        const LocalSyncSettingsSection(),
+        _buildOthersSection(context),
+        const SizedBox(height: 20),
+        const MiniPlayerBottomSpace(),
+      ],
+    );
+
     return Scaffold(
       appBar: AppBar(title: Text(context.l10n!.settings)),
       body: SingleChildScrollView(
         padding: commonSingleChildScrollViewPadding,
-        child: Column(
-          children: <Widget>[
-            _buildPreferencesSection(
-              context,
-              primaryColor,
-              activatedColor,
-              inactivatedColor,
-            ),
-            if (!offlineMode.value) _buildOnlineFeaturesSection(context),
-            _buildOthersSection(context),
-            const SizedBox(height: 20),
-            const MiniPlayerBottomSpace(),
-          ],
-        ),
+        child: isDesktopPlatform
+            ? Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 880),
+                  child: content,
+                ),
+              )
+            : content,
       ),
     );
   }
@@ -97,6 +110,19 @@ class SettingsPage extends StatelessWidget {
           context.l10n!.accentColor,
           FluentIcons.color_24_regular,
           borderRadius: commonCustomBarRadiusFirst,
+          trailing: isDesktopPlatform
+              ? Container(
+                  width: 26,
+                  height: 26,
+                  decoration: BoxDecoration(
+                    color: primaryColorSetting,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: Theme.of(context).colorScheme.outlineVariant,
+                    ),
+                  ),
+                )
+              : null,
           onTap: () => _showAccentColorPicker(context),
         ),
         CustomBar(
@@ -114,11 +140,12 @@ class SettingsPage extends StatelessWidget {
           FluentIcons.music_note_1_24_regular,
           onTap: () => _showAudioQualityPicker(context),
         ),
-        CustomBar(
-          context.l10n!.equalizer,
-          FluentIcons.data_histogram_24_regular,
-          onTap: () => context.push('/settings/equalizer'),
-        ),
+        if (isAndroidPlatform)
+          CustomBar(
+            context.l10n!.equalizer,
+            FluentIcons.data_histogram_24_regular,
+            onTap: () => context.push('/settings/equalizer'),
+          ),
         if (themeMode == ThemeMode.dark)
           CustomBar(
             context.l10n!.pureBlackTheme,
@@ -129,15 +156,16 @@ class SettingsPage extends StatelessWidget {
               onChanged: (value) => _togglePureBlack(context, value),
             ),
           ),
-        CustomBar(
-          context.l10n!.dynamicColor,
-          FluentIcons.toggle_left_24_regular,
-          description: context.l10n!.dynamicColorDescription,
-          trailing: Switch(
-            value: useSystemColor.value,
-            onChanged: (value) => _toggleSystemColor(context, value),
+        if (isAndroidPlatform)
+          CustomBar(
+            context.l10n!.dynamicColor,
+            FluentIcons.toggle_left_24_regular,
+            description: context.l10n!.dynamicColorDescription,
+            trailing: Switch(
+              value: useSystemColor.value,
+              onChanged: (value) => _toggleSystemColor(context, value),
+            ),
           ),
-        ),
 
         ValueListenableBuilder<bool>(
           valueListenable: showAudioQualityBadge,
@@ -149,6 +177,20 @@ class SettingsPage extends StatelessWidget {
               trailing: Switch(
                 value: value,
                 onChanged: (value) => _toggleAudioQualityBadge(context, value),
+              ),
+            );
+          },
+        ),
+        ValueListenableBuilder<bool>(
+          valueListenable: syncedLyricsEnabled,
+          builder: (_, value, __) {
+            return CustomBar(
+              context.l10n!.syncedLyrics,
+              FluentIcons.text_quote_24_regular,
+              description: context.l10n!.syncedLyricsDescription,
+              trailing: Switch(
+                value: value,
+                onChanged: (value) => _toggleSyncedLyrics(context, value),
               ),
             );
           },
@@ -220,7 +262,7 @@ class SettingsPage extends StatelessWidget {
             );
           },
         ),
-        if (!isFdroidBuild)
+        if (!isFdroidBuild && isMobilePlatform)
           ValueListenableBuilder<bool?>(
             valueListenable: shouldWeCheckUpdates,
             builder: (_, value, __) {
@@ -327,7 +369,7 @@ class SettingsPage extends StatelessWidget {
             confirmationMessage: context.l10n!.clearSearchHistoryQuestion,
             onSubmit: () {
               searchHistoryNotifier.value = [];
-              deleteData('user', 'searchHistory');
+              addOrUpdateData('user', 'searchHistory', <dynamic>[]);
               showToast(context, '${context.l10n!.searchHistoryMsg}!');
             },
           ),
@@ -340,7 +382,7 @@ class SettingsPage extends StatelessWidget {
             confirmationMessage: context.l10n!.clearRecentlyPlayedQuestion,
             onSubmit: () {
               userRecentlyPlayed.value = [];
-              deleteData('user', 'recentlyPlayedSongs');
+              addOrUpdateData('user', 'recentlyPlayedSongs', <dynamic>[]);
               showToast(context, '${context.l10n!.recentlyPlayedMsg}!');
             },
           ),
@@ -399,8 +441,14 @@ class SettingsPage extends StatelessWidget {
           context.l10n!.restoreUserData,
           FluentIcons.cloud_add_24_regular,
           onTap: () async {
+            var storageChanged = false;
             try {
-              final result = await restoreData(context);
+              await LocalSyncService.instance.pauseForStorageRestore();
+              if (!context.mounted) return;
+              final result = await restoreData(
+                context,
+                onStorageChanged: (changed) => storageChanged = changed,
+              );
               if (result.success) {
                 reloadSettingsFromStorage();
                 reloadSongLibraryStateFromStorage();
@@ -444,10 +492,14 @@ class SettingsPage extends StatelessWidget {
                   icon: FluentIcons.error_circle_24_regular,
                 );
               }
+            } finally {
+              await LocalSyncService.instance.resumeAfterStorageRestore(
+                storageChanged: storageChanged,
+              );
             }
           },
         ),
-        if (!isFdroidBuild)
+        if (!isFdroidBuild && isMobilePlatform)
           CustomBar(
             context.l10n!.downloadAppUpdate,
             FluentIcons.arrow_download_24_regular,
@@ -531,10 +583,14 @@ class SettingsPage extends StatelessWidget {
           onTap: () =>
               launchURL(Uri.parse('https://crowdin.com/project/musify')),
         ),
-        CustomBar(
-          '${context.l10n!.copyLogs} (${logger.getLogCount()})',
-          FluentIcons.error_circle_24_regular,
-          onTap: () async => showToast(context, await logger.copyLogs(context)),
+        ValueListenableBuilder<int>(
+          valueListenable: logger.logCount,
+          builder: (context, logCount, _) => CustomBar(
+            '${context.l10n!.copyLogs} ($logCount)',
+            FluentIcons.error_circle_24_regular,
+            onTap: () async =>
+                showToast(context, await logger.copyLogs(context)),
+          ),
         ),
         CustomBar(
           context.l10n!.about,
@@ -546,7 +602,64 @@ class SettingsPage extends StatelessWidget {
     );
   }
 
+  // Persistent bottom sheets are not routes, so close them by controller.
+  void _closePicker(BuildContext context) {
+    if (isDesktopPlatform) {
+      Navigator.of(context, rootNavigator: true).pop();
+    } else {
+      closeCurrentBottomSheet();
+    }
+  }
+
   void _showAccentColorPicker(BuildContext context) {
+    if (isDesktopPlatform) {
+      _showPickerDialog(
+        context,
+        title: context.l10n!.accentColor,
+        content: GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 10,
+            mainAxisSpacing: 10,
+            crossAxisSpacing: 10,
+          ),
+          itemCount: availableColors.length,
+          itemBuilder: (context, index) {
+            final color = availableColors[index];
+            final isSelected = color == primaryColorSetting;
+
+            return InkWell(
+              customBorder: const CircleBorder(),
+              onTap: () => _selectAccentColor(context, color),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: color,
+                  shape: BoxShape.circle,
+                  border: isSelected
+                      ? Border.all(
+                          color: Theme.of(context).colorScheme.onSurface,
+                          width: 3,
+                        )
+                      : null,
+                ),
+                child: isSelected
+                    ? Icon(
+                        FluentIcons.checkmark_20_filled,
+                        color: color.computeLuminance() > 0.5
+                            ? Colors.black
+                            : Colors.white,
+                        size: 20,
+                      )
+                    : null,
+              ),
+            );
+          },
+        ),
+      );
+      return;
+    }
+
     final colorScheme = Theme.of(context).colorScheme;
 
     showCustomBottomSheet(
@@ -567,20 +680,7 @@ class SettingsPage extends StatelessWidget {
             final isSelected = color == primaryColorSetting;
 
             return GestureDetector(
-              onTap: () {
-                addOrUpdateData<int>(
-                  'settings',
-                  'accentColor',
-                  color.toARGB32(),
-                );
-                Musify.updateAppState(
-                  context,
-                  newAccentColor: color,
-                  useSystemColor: false,
-                );
-                showToast(context, context.l10n!.accentChangeMsg);
-                Navigator.pop(context);
-              },
+              onTap: () => _selectAccentColor(context, color),
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 200),
                 decoration: BoxDecoration(
@@ -607,13 +707,62 @@ class SettingsPage extends StatelessWidget {
     );
   }
 
+  void _selectAccentColor(BuildContext context, Color color) {
+    addOrUpdateData<int>('settings', 'accentColor', color.toARGB32());
+    Musify.updateAppState(
+      context,
+      newAccentColor: color,
+      useSystemColor: false,
+    );
+    showToast(context, context.l10n!.accentChangeMsg);
+    _closePicker(context);
+  }
+
   void _showThemeModePicker(BuildContext context) {
     final availableModes = [ThemeMode.system, ThemeMode.light, ThemeMode.dark];
-    const modeIcons = [
-      FluentIcons.phone_24_regular,
+    final modeIcons = [
+      if (isDesktopPlatform)
+        FluentIcons.desktop_24_regular
+      else
+        FluentIcons.phone_24_regular,
       FluentIcons.weather_sunny_24_regular,
       FluentIcons.weather_moon_24_regular,
     ];
+    final modeNames = [
+      context.l10n!.themeModeSystem,
+      context.l10n!.themeModeLight,
+      context.l10n!.themeModeDark,
+    ];
+
+    Widget buildModeBar(int index) {
+      final mode = availableModes[index];
+
+      return BottomSheetBar(
+        modeNames[index],
+        () {
+          addOrUpdateData<int>('settings', 'themeIndex', mode.index);
+          Musify.updateAppState(context, newThemeMode: mode);
+          _closePicker(context);
+        },
+        themeMode == mode,
+        icon: modeIcons[index],
+      );
+    }
+
+    if (isDesktopPlatform) {
+      _showPickerDialog(
+        context,
+        title: context.l10n!.themeMode,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var index = 0; index < availableModes.length; index++)
+              buildModeBar(index),
+          ],
+        ),
+      );
+      return;
+    }
 
     showCustomBottomSheet(
       context,
@@ -622,25 +771,7 @@ class SettingsPage extends StatelessWidget {
         physics: const BouncingScrollPhysics(),
         padding: commonListViewBottomPadding,
         itemCount: availableModes.length,
-        itemBuilder: (context, index) {
-          final mode = availableModes[index];
-          final modeNames = [
-            context.l10n!.themeModeSystem,
-            context.l10n!.themeModeLight,
-            context.l10n!.themeModeDark,
-          ];
-
-          return BottomSheetBar(
-            modeNames[mode.index],
-            () {
-              addOrUpdateData<int>('settings', 'themeIndex', mode.index);
-              Musify.updateAppState(context, newThemeMode: mode);
-              Navigator.pop(context);
-            },
-            themeMode == mode,
-            icon: modeIcons[mode.index],
-          );
-        },
+        itemBuilder: (context, index) => buildModeBar(index),
       ),
     );
   }
@@ -653,6 +784,35 @@ class SettingsPage extends StatelessWidget {
         ? '$activeLanguageCode-$activeScriptCode'
         : activeLanguageCode;
 
+    Widget buildLanguageBar(int index) {
+      final language = availableLanguages[index];
+      final newLocale = getLocaleFromLanguageCode(language);
+      final newLocaleFullCode = newLocale.scriptCode != null
+          ? '${newLocale.languageCode}-${newLocale.scriptCode}'
+          : newLocale.languageCode;
+
+      return BottomSheetBar(getLanguageDisplayName(context, language), () {
+        addOrUpdateData<String>('settings', 'languageCode', newLocaleFullCode);
+        Musify.updateAppState(context, newLocale: newLocale);
+        showToast(context, context.l10n!.languageMsg);
+        _closePicker(context);
+      }, activeLanguageFullCode == newLocaleFullCode);
+    }
+
+    if (isDesktopPlatform) {
+      _showPickerDialog(
+        context,
+        title: context.l10n!.language,
+        height: 460,
+        content: ListView.builder(
+          padding: commonListViewBottomPadding,
+          itemCount: availableLanguages.length,
+          itemBuilder: (context, index) => buildLanguageBar(index),
+        ),
+      );
+      return;
+    }
+
     showCustomBottomSheet(
       context,
       ListView.builder(
@@ -660,24 +820,7 @@ class SettingsPage extends StatelessWidget {
         physics: const BouncingScrollPhysics(),
         padding: commonListViewBottomPadding,
         itemCount: availableLanguages.length,
-        itemBuilder: (context, index) {
-          final language = availableLanguages[index];
-          final newLocale = getLocaleFromLanguageCode(language);
-          final newLocaleFullCode = newLocale.scriptCode != null
-              ? '${newLocale.languageCode}-${newLocale.scriptCode}'
-              : newLocale.languageCode;
-
-          return BottomSheetBar(getLanguageDisplayName(context, language), () {
-            addOrUpdateData<String>(
-              'settings',
-              'languageCode',
-              newLocaleFullCode,
-            );
-            Musify.updateAppState(context, newLocale: newLocale);
-            showToast(context, context.l10n!.languageMsg);
-            Navigator.pop(context);
-          }, activeLanguageFullCode == newLocaleFullCode);
-        },
+        itemBuilder: (context, index) => buildLanguageBar(index),
       ),
     );
   }
@@ -695,6 +838,37 @@ class SettingsPage extends StatelessWidget {
       FluentIcons.speaker_2_24_filled,
     ];
 
+    Widget buildQualityBar(int index) {
+      final quality = availableQualities[index];
+
+      return BottomSheetBar(
+        qualityNames[index],
+        () {
+          addOrUpdateData<String>('settings', 'audioQuality', quality);
+          audioQualitySetting.value = quality;
+          showToast(context, context.l10n!.audioQualityMsg);
+          _closePicker(context);
+        },
+        audioQualitySetting.value == quality,
+        icon: qualityIcons[index],
+      );
+    }
+
+    if (isDesktopPlatform) {
+      _showPickerDialog(
+        context,
+        title: context.l10n!.audioQuality,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var index = 0; index < availableQualities.length; index++)
+              buildQualityBar(index),
+          ],
+        ),
+      );
+      return;
+    }
+
     showCustomBottomSheet(
       context,
       ListView.builder(
@@ -702,22 +876,34 @@ class SettingsPage extends StatelessWidget {
         physics: const BouncingScrollPhysics(),
         padding: commonListViewBottomPadding,
         itemCount: availableQualities.length,
-        itemBuilder: (context, index) {
-          final quality = availableQualities[index];
-
-          return BottomSheetBar(
-            qualityNames[index],
-            () {
-              addOrUpdateData<String>('settings', 'audioQuality', quality);
-              audioQualitySetting.value = quality;
-              showToast(context, context.l10n!.audioQualityMsg);
-              Navigator.pop(context);
-            },
-            audioQualitySetting.value == quality,
-            icon: qualityIcons[index],
-          );
-        },
+        itemBuilder: (context, index) => buildQualityBar(index),
       ),
+    );
+  }
+
+  void _showPickerDialog(
+    BuildContext context, {
+    required String title,
+    required Widget content,
+    double? height,
+  }) {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: Text(title),
+          contentPadding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          content: SizedBox(width: 420, height: height, child: content),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: Text(
+                MaterialLocalizations.of(dialogContext).cancelButtonLabel,
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -742,6 +928,12 @@ class SettingsPage extends StatelessWidget {
   void _toggleAudioQualityBadge(BuildContext context, bool value) {
     addOrUpdateData<bool>('settings', 'showAudioQualityBadge', value);
     showAudioQualityBadge.value = value;
+    showToast(context, context.l10n!.settingChangedMsg);
+  }
+
+  void _toggleSyncedLyrics(BuildContext context, bool value) {
+    addOrUpdateData<bool>('settings', 'syncedLyricsEnabled', value);
+    syncedLyricsEnabled.value = value;
     showToast(context, context.l10n!.settingChangedMsg);
   }
 
