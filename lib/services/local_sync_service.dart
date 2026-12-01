@@ -201,6 +201,8 @@ class LocalSyncService {
   static const int _maxDiscoveryDatagramBytes = 512;
   static const int _maxDiscoveryNameRunes = 60;
   static const int _minPeerPort = 1024;
+  static const int _maxLargeBodies = 2;
+  static const Duration _pairCooldown = Duration(minutes: 5);
 
   static const String _discoveryRequest = 'MUSIFY_DISCOVERY_REQUEST';
   static const String _discoveryResponse = 'MUSIFY_DISCOVERY_RESPONSE';
@@ -209,6 +211,11 @@ class LocalSyncService {
   static const String _enabledKey = 'localSyncEnabled';
   static const String _automaticKey = 'localSyncAutomatic';
   static const String _lastSyncedAtKey = 'localSyncLastSyncedAt';
+
+  String get _shortId {
+    final id = LibraryMergeService.deviceId;
+    return (id.length <= 4 ? id : id.substring(id.length - 4)).toUpperCase();
+  }
 
   final ValueNotifier<LocalSyncState> state = ValueNotifier(
     const LocalSyncState(),
@@ -237,15 +244,25 @@ class LocalSyncService {
   /// How long a request may take to send its body.
   final Duration _bodyTimeout;
 
-  /// A large body is read by one request at a time: the others would pile
-  /// up to 64 MB each, and none of them has proven who sent it yet.
-  bool _largeBodyActive = false;
+  /// Large bodies are read from at most [_maxLargeBodies] addresses at once,
+  /// and from one request per address: the others would pile up to 64 MB
+  /// each, and none of them has proven who sent it yet.
+  final Set<String> _largeBodyAddresses = {};
+
+  /// Addresses that held the pairing slot without finishing, and until when
+  /// they may not start another pairing.
+  final Map<String, DateTime> _pairCooldownUntil = {};
+
+  static const int _pairStrikeLimit = 3;
+  final Map<String, int> _pairStrikes = {};
 
   /// Runs once a pairing is trusted and before the reply is sent (tests).
   @visibleForTesting
   Future<void> Function()? beforePairingReply;
-  final http.Client _client = http.Client();
+  http.Client? _clientInstance;
+  http.Client get _client => _clientInstance ??= http.Client();
   Future<void> _pairedWrites = Future.value();
+  final Map<String, Future<void>> _counterWrites = {};
   Future<void> _serverOperations = Future.value();
   int _activeTransfers = 0;
   Completer<void>? _transfersIdle;
@@ -273,6 +290,7 @@ class LocalSyncService {
   DateTime? _lastPairingRequest;
   Completer<bool>? _pendingCompleter;
   Timer? _pendingTimer;
+  String? _pendingAddress;
 
   // Pairing started from this device, reused if the user retries the PIN.
   String? _outgoingSession;
@@ -295,7 +313,7 @@ class LocalSyncService {
   int? get serverPort => _httpServer?.port;
 
   String get deviceName => isAndroidPlatform
-      ? 'Musify (Android)'
+      ? 'Musify (Android $_shortId)'
       : 'Musify (${Platform.localHostname})';
 
   Future<void> initialise() async {
@@ -325,21 +343,37 @@ class LocalSyncService {
     }
   }
 
+  DateTime? _restoreStartedAt;
+  bool get _storageRestoreInProgress =>
+      _restoreStartedAt != null &&
+      DateTime.now().difference(_restoreStartedAt!) <
+          const Duration(minutes: 5);
+
+  /// Periodic and startup work: brings a dead server back up, then syncs.
+  Future<void> _tick() async {
+    if (!localSyncEnabled.value || _storageRestoreInProgress) return;
+    if (_httpServer == null) {
+      try {
+        await startServer();
+      } catch (_) {
+        return; // Logged by startServer; retried on the next tick.
+      }
+    }
+    await triggerSilentSync();
+  }
+
   /// Only while local sync is on.
   Future<void> _startBackgroundWork({bool startupSync = false}) async {
     await rebindStorageListeners();
     _periodicTimer?.cancel();
     _periodicTimer = Timer.periodic(
       autoSyncInterval,
-      (_) => unawaited(triggerSilentSync()),
+      (_) => unawaited(_tick()),
     );
     _startupTimer?.cancel();
     _startupTimer = null;
     if (!startupSync) return;
-    _startupTimer = Timer(
-      _startupSyncDelay,
-      () => unawaited(triggerSilentSync()),
-    );
+    _startupTimer = Timer(_startupSyncDelay, () => unawaited(_tick()));
   }
 
   Future<void> _stopBackgroundWork() async {
@@ -364,6 +398,7 @@ class LocalSyncService {
   }
 
   Future<void> pauseForStorageRestore() async {
+    _restoreStartedAt = DateTime.now();
     _localChangeTimer?.cancel();
     await stopServer();
     await Future.wait(_outbound.values.toList());
@@ -373,13 +408,17 @@ class LocalSyncService {
   /// [storageChanged] is false when the restore was cancelled or rolled back:
   /// the library is as it was, so the baseline still describes it.
   Future<void> resumeAfterStorageRestore({bool storageChanged = true}) async {
-    reloadSettingsFromStorage();
-    if (storageChanged) await LibraryMergeService.forgetBaseline();
-    if (localSyncEnabled.value) {
-      await _startBackgroundWork();
-      await startServer();
-    } else {
-      await _stopBackgroundWork();
+    try {
+      reloadSettingsFromStorage();
+      if (storageChanged) await LibraryMergeService.forgetBaseline();
+      if (localSyncEnabled.value) {
+        await _startBackgroundWork();
+        await startServer();
+      } else {
+        await _stopBackgroundWork();
+      }
+    } finally {
+      _restoreStartedAt = null;
     }
   }
 
@@ -389,7 +428,9 @@ class LocalSyncService {
     _localChangeTimer?.cancel();
     await _userBoxSubscription?.cancel();
     await stopServer();
-    _client.close();
+    _clientInstance?.close();
+    _clientInstance = null;
+    _initialised = false;
   }
 
   /// Turns local sync on or off; false if the server could not start.
@@ -411,6 +452,7 @@ class LocalSyncService {
       return false;
     }
     await _startBackgroundWork();
+    _clearBackoff();
     unawaited(triggerSilentSync());
     return true;
   }
@@ -419,6 +461,7 @@ class LocalSyncService {
     await Hive.box('settings').put(_automaticKey, enabled);
     localSyncAutomatic.value = enabled;
     if (enabled) {
+      _clearBackoff();
       unawaited(triggerSilentSync());
     } else {
       _localChangeTimer?.cancel();
@@ -442,7 +485,16 @@ class LocalSyncService {
     }
     await Hive.box('settings')
         .put('localSyncCategories', categories.map((e) => e.name).toList());
-    if (categories.isNotEmpty) _scheduleLocalSync();
+    if (categories.isNotEmpty) {
+      _clearBackoff();
+      _scheduleLocalSync();
+    }
+  }
+
+  /// A settings change may be what was making devices fail: try them again now.
+  void _clearBackoff() {
+    _retryAfter.clear();
+    _retryCount.clear();
   }
 
   void _beginTransfer() => _activeTransfers++;
@@ -460,6 +512,27 @@ class LocalSyncService {
       .firstOrNull;
 
   bool isDevicePaired(String deviceId) => _paired(deviceId) != null;
+
+  Future<T> _serializeCounter<T>(
+    String deviceId,
+    Future<T> Function() action,
+  ) async {
+    final previous = _counterWrites[deviceId] ?? Future<void>.value();
+    final done = Completer<void>();
+
+    _counterWrites[deviceId] = done.future;
+
+    try {
+      await previous;
+      return await action();
+    } finally {
+      done.complete();
+
+      if (identical(_counterWrites[deviceId], done.future)) {
+        unawaited(_counterWrites.remove(deviceId));
+      }
+    }
+  }
 
   Future<void> _serializePaired(Future<void> Function() action) {
     final result = _pairedWrites.then((_) => action());
@@ -485,11 +558,17 @@ class LocalSyncService {
       ..removeWhere((item) => item.deviceId == deviceId);
     await _storePairedDevices(updated);
     await _dropCounters((key) => key.contains(':$deviceId:'));
+    _retryAfter.remove(deviceId);
+    _retryCount.remove(deviceId);
+    _verifiedAddress.remove(deviceId);
   });
 
   Future<void> forgetAllDevices() => _serializePaired(() async {
     await _storePairedDevices(const []);
     await _dropCounters((_) => true);
+    _retryAfter.clear();
+    _retryCount.clear();
+    _verifiedAddress.clear();
   });
 
   Iterable<String> _counterKeys(bool Function(String key) matches) =>
@@ -585,6 +664,9 @@ class LocalSyncService {
     final datagram = _udpSocket?.receive();
     final server = _httpServer;
     if (datagram == null || server == null) return;
+    if (!_isPeerAddress(datagram.address, allowLoopback: _allowLoopbackPeers)) {
+      return;
+    }
 
     String message;
     try {
@@ -594,13 +676,24 @@ class LocalSyncService {
     }
     if (message != _discoveryRequest) return;
 
+    final safeName = _sanitizeName(deviceName.replaceAll(';', ' '));
     final response =
-        '$_discoveryResponse;${deviceName.replaceAll(';', ' ')};'
+        '$_discoveryResponse;$safeName;'
         '${server.port};${LibraryMergeService.deviceId}';
     _udpSocket?.send(utf8.encode(response), datagram.address, datagram.port);
   }
 
   Future<void> _handle(HttpRequest request) async {
+    final remote = request.connectionInfo?.remoteAddress;
+    if (remote == null ||
+        !_isPeerAddress(remote, allowLoopback: _allowLoopbackPeers)) {
+      try {
+        request.response.statusCode = 403;
+        await request.response.close();
+      } catch (_) {}
+      return;
+    }
+
     final handler = request.method != 'POST'
         ? null
         : switch (request.uri.path) {
@@ -704,13 +797,23 @@ class LocalSyncService {
         return (426, {'error': 'upgrade_required'});
       }
       final id = data['clientId'];
-      if (id is! String || id.isEmpty || id.length > 128) {
+      if (id is! String || !_isValidDeviceId(id)) {
         return (400, {'error': 'invalid_pairing'});
       }
       final now = _pairingNow();
+      final address = request.connectionInfo?.remoteAddress.address;
+      _pairCooldownUntil.removeWhere((_, until) => !until.isAfter(now));
+      if (address != null && _pairCooldownUntil.containsKey(address)) {
+        return (429, {'error': 'pairing_busy'});
+      }
       final blockedUntil = Hive.box('userNoBackup')
           .get('localSyncPairBlockedUntil');
-      if (blockedUntil is int && now.millisecondsSinceEpoch < blockedUntil) {
+
+      final nowMs = now.millisecondsSinceEpoch;
+
+      if (blockedUntil is int &&
+          nowMs < blockedUntil &&
+          blockedUntil - nowMs <= _pairBlockCap.inMilliseconds) {
         return (429, {'error': 'pairing_busy'});
       }
       if (_pendingSession != null ||
@@ -721,12 +824,12 @@ class LocalSyncService {
       }
       _lastPairingRequest = now;
       _pendingClientId = id;
-      final name = data['clientName']?.toString() ?? 'Musify';
-      _pendingClientName = name.substring(0, min(100, name.length));
+      _pendingAddress = address;
+      _pendingClientName = _sanitizeName(data['clientName']?.toString() ?? '');
       final session = SyncSecurity.randomToken(16);
       _pendingSession = session;
       _pendingCompleter = Completer<bool>();
-      _pendingTimer = Timer(_pairingTimeout, _cancelPendingPairing);
+      _pendingTimer = Timer(_pairingTimeout, _expirePendingPairing);
       final ownId = LibraryMergeService.deviceId;
       final pairing = await PinPairingReceiver.create('$id|$ownId|$session');
       if (_pendingSession != session) {
@@ -817,8 +920,15 @@ class LocalSyncService {
         error: e,
         stackTrace: stackTrace,
       );
+
       _cancelPendingPairing();
+
+      if (completer != null && !completer.isCompleted) {
+        completer.complete(false);
+      }
+
       await _undoTrust(id, previous, counters);
+
       return (500, {'error': 'pairing_failed'});
     }
   }
@@ -901,6 +1011,8 @@ class LocalSyncService {
         await _savePairedDeviceUnlocked(
           PairedSyncDevice(deviceId: deviceId, name: name, secret: secret),
         );
+        _retryAfter.remove(deviceId);
+        _retryCount.remove(deviceId);
         await _dropCounters(
           (key) =>
               key.contains(':$deviceId:') && !key.endsWith(syncDigest(secret)),
@@ -920,14 +1032,20 @@ class LocalSyncService {
       throw const _HttpFailure(413, 'too_large');
     }
     final large = maxBytes > _smallMessageBytes;
+    String? lockedAddress;
     if (large) {
       // The device id is public (discovery answers with it), so a large body
-      // is not trusted yet: its size must be known, and only one is read.
+      // is not trusted yet: its size must be known, and only a few are read
+      // at once, at most one per address.
       if (request.contentLength < 0) {
         throw const _HttpFailure(411, 'length_required');
       }
-      if (_largeBodyActive) throw const _HttpFailure(429, 'busy');
-      _largeBodyActive = true;
+      final address = request.connectionInfo?.remoteAddress.address ?? '';
+      if (_largeBodyAddresses.length >= _maxLargeBodies ||
+          !_largeBodyAddresses.add(address)) {
+        throw const _HttpFailure(429, 'busy');
+      }
+      lockedAddress = address;
     }
     final Map<String, dynamic> body;
     try {
@@ -951,21 +1069,31 @@ class LocalSyncService {
     } catch (_) {
       throw const _HttpFailure(400, 'invalid');
     } finally {
-      if (large) _largeBodyActive = false;
+      if (lockedAddress != null) _largeBodyAddresses.remove(lockedAddress);
     }
     final nonce = body['requestId'];
     if (nonce is! String || nonce.length < 20 || nonce.length > 128) {
       throw const _HttpFailure(400, 'invalid_request');
     }
-    final store = Hive.box('userNoBackup');
     final counterKey = 'localSyncReceived:$id:${syncDigest(peer.secret)}';
+
     final sequence = body['sequence'];
-    if (sequence is! int ||
-        sequence <= (store.get(counterKey, defaultValue: 0) as int)) {
-      throw const _HttpFailure(403, 'replayed_request');
+
+    if (sequence is! int || sequence < 1) {
+      throw const _HttpFailure(400, 'invalid_request');
     }
-    await store.put(counterKey, sequence);
-    await store.flush();
+
+    await _serializeCounter(id, () async {
+      final store = Hive.box('userNoBackup');
+      final previous = store.get(counterKey, defaultValue: 0);
+
+      if (previous is! int || sequence <= previous) {
+        throw const _HttpFailure(403, 'replayed_request');
+      }
+
+      await store.put(counterKey, sequence);
+      await store.flush();
+    });
     return (body: body, peer: peer);
   }
 
@@ -1043,7 +1171,27 @@ class LocalSyncService {
   }
 
   /// Rejects the pairing request currently shown on this device, if any.
-  void rejectIncomingPairing() => _cancelPendingPairing();
+  void rejectIncomingPairing() {
+    _startPairCooldown(_pendingAddress);
+    _cancelPendingPairing();
+  }
+
+  void _startPairCooldown(String? address) {
+    if (address == null) return;
+    final strikes = (_pairStrikes[address] ?? 0) + 1;
+    if (strikes < _pairStrikeLimit) {
+      _pairStrikes[address] = strikes;
+      return;
+    }
+    _pairStrikes.remove(address);
+    _pairCooldownUntil[address] = _pairingNow().add(_pairCooldown);
+  }
+
+  /// The attempt timed out without a verification.
+  void _expirePendingPairing() {
+    _startPairCooldown(_pendingAddress);
+    _cancelPendingPairing();
+  }
 
   void _cancelPendingPairing() {
     final completer = _pendingCompleter;
@@ -1057,6 +1205,7 @@ class LocalSyncService {
     _pendingTimer?.cancel();
     _pendingTimer = null;
     _pendingClientId = null;
+    _pendingAddress = null;
     _pendingClientName = null;
     _pendingPairing = null;
     _pendingSession = null;
@@ -1077,10 +1226,13 @@ class LocalSyncService {
     RawDatagramSocket? socket;
     StreamSubscription<RawSocketEvent>? subscription;
     final ownDeviceId = LibraryMergeService.deviceId;
+    var acquiredLock = false;
 
     try {
-      if (isAndroidPlatform) await _acquireMulticastLock();
-
+      if (isAndroidPlatform && _httpServer == null) {
+        await _acquireMulticastLock();
+        acquiredLock = true;
+      }
       socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0)
         ..broadcastEnabled = true;
 
@@ -1170,9 +1322,7 @@ class LocalSyncService {
     } finally {
       await subscription?.cancel();
       socket?.close();
-      if (isAndroidPlatform && _httpServer == null) {
-        await _releaseMulticastLock();
-      }
+      if (acquiredLock) await _releaseMulticastLock();
     }
 
     return discovered;
@@ -1343,7 +1493,7 @@ class LocalSyncService {
       return;
     }
     _lastResumeSync = DateTime.now();
-    await triggerSilentSync();
+    await _tick();
   }
 
   /// Syncs with every paired device found by a short discovery, without UI.
@@ -1385,6 +1535,8 @@ class LocalSyncService {
         if (await _syncQuietly(targets[i])) lastChanged = i;
       }
       for (var i = 0; i < lastChanged; i++) {
+        final until = _retryAfter[targets[i].deviceId];
+        if (until != null && until.isAfter(DateTime.now())) continue;
         await _syncQuietly(targets[i]);
       }
     } finally {
@@ -1404,10 +1556,22 @@ class LocalSyncService {
       return result.local.isNotEmpty;
     } catch (e) {
       logger.log('Automatic local sync with ${device.name} failed: $e');
+      // The server stopped (restore, sync turned off): not the device's fault.
+      if (e is _LocalSyncException && e.error == LocalSyncError.notRunning) {
+        return false;
+      }
+      final untrusted =
+          (e is _LocalSyncException && e.error == LocalSyncError.untrusted) ||
+          (e is _HttpFailure &&
+              e.status == 403 &&
+              e.code == 'not_paired' &&
+              _verifiedAddress[device.deviceId] == device.ip);
       final count = (_retryCount[device.deviceId] ?? 0) + 1;
       _retryCount[device.deviceId] = count;
       _retryAfter[device.deviceId] = DateTime.now().add(
-        Duration(seconds: min(1800, 30 * pow(2, min(count, 6)).toInt())),
+        untrusted
+            ? const Duration(hours: 24)
+            : Duration(seconds: min(1800, 30 * pow(2, min(count, 6)).toInt())),
       );
       return false;
     }
@@ -1424,9 +1588,10 @@ class LocalSyncService {
       'clientId': LibraryMergeService.deviceId,
       'clientName': deviceName,
     }, timeout: _shortTimeout);
-    if (response['deviceId'] != target.deviceId ||
-        response['session'] is! String ||
-        response['challenge'] is! Map) {
+    if (response['deviceId'] != target.deviceId) {
+      throw const _LocalSyncException(LocalSyncError.unreachable);
+    }
+    if (response['session'] is! String || response['challenge'] is! Map) {
       throw const _LocalSyncException(LocalSyncError.updateRequired);
     }
     _outgoingSession = response['session'];
@@ -1458,7 +1623,7 @@ class LocalSyncService {
     }
     await _trust(
       target.deviceId,
-      proof['deviceName']?.toString() ?? target.name,
+      _sanitizeName(proof['deviceName']?.toString() ?? target.name),
       secret,
     );
     _outgoingSession = null;
@@ -1585,17 +1750,29 @@ class LocalSyncService {
   }
 
   Future<void> _recordSync(String deviceId, String name) async {
-    final now = DateTime.now().toUtc();
-    await Hive.box('settings').put(_lastSyncedAtKey, now.toIso8601String());
-    localSyncLastSyncedAt.value = now;
-    await _serializePaired(() async {
-      final peer = _paired(deviceId);
-      if (peer != null && peer.name != name) {
-        await _savePairedDeviceUnlocked(
-          PairedSyncDevice(deviceId: deviceId, name: name, secret: peer.secret),
-        );
-      }
-    });
+    try {
+      final now = DateTime.now().toUtc();
+      await Hive.box('settings').put(_lastSyncedAtKey, now.toIso8601String());
+      localSyncLastSyncedAt.value = now;
+      await _serializePaired(() async {
+        final peer = _paired(deviceId);
+        if (peer != null && peer.name != name) {
+          await _savePairedDeviceUnlocked(
+            PairedSyncDevice(
+              deviceId: deviceId,
+              name: name,
+              secret: peer.secret,
+            ),
+          );
+        }
+      });
+    } catch (e, stackTrace) {
+      logger.log(
+        'Local sync could not record a finished sync',
+        error: e,
+        stackTrace: stackTrace,
+      );
+    }
   }
 
   Future<Map<String, dynamic>> _post(
@@ -1617,18 +1794,38 @@ class LocalSyncService {
     if (encoded.length > maxSyncMessageBytes) {
       throw const _LocalSyncException(LocalSyncError.tooLarge);
     }
+
+    final abort = Completer<void>();
+    // The deadline covers sending, the other side's merge and its reply, so it
+    // grows with the message: one second per 256 KiB, doubled for the reply.
+    final allowance = Duration(seconds: encoded.length ~/ (256 * 1024) * 2);
+    final deadline = Timer(timeout + allowance, () {
+      if (!abort.isCompleted) abort.complete();
+    });
     final outgoing =
-        http.Request(
+        http.AbortableRequest(
             'POST',
             Uri(scheme: 'http', host: target.ip, port: target.port, path: path),
+            abortTrigger: abort.future,
           )
           // A peer must not be able to send this request on to another host.
           ..followRedirects = false
           ..maxRedirects = 0
           ..headers.addAll({'Content-Type': 'application/json', ...headers})
           ..bodyBytes = encoded;
-    final response = await _client.send(outgoing).timeout(timeout);
-    final responseBytes = await _readMessage(response.stream).timeout(timeout);
+
+    final int statusCode;
+    final Uint8List responseBytes;
+    try {
+      final response = await _client.send(outgoing);
+      statusCode = response.statusCode;
+      responseBytes = await _readMessage(response.stream);
+    } on http.RequestAbortedException {
+      throw TimeoutException('Request to ${target.ip} timed out');
+    } finally {
+      deadline.cancel();
+    }
+
     dynamic decoded;
     try {
       decoded = json.decode(utf8.decode(responseBytes));
@@ -1636,9 +1833,9 @@ class LocalSyncService {
       decoded = null;
     }
 
-    if (response.statusCode < 200 || response.statusCode >= 300) {
+    if (statusCode < 200 || statusCode >= 300) {
       final code = decoded is Map ? decoded['error']?.toString() : null;
-      throw _HttpFailure(response.statusCode, code ?? '');
+      throw _HttpFailure(statusCode, code ?? '');
     }
     if (decoded is! Map) {
       throw const _LocalSyncException(LocalSyncError.failed);
@@ -1655,6 +1852,7 @@ class LocalSyncService {
         429 => LocalSyncError.busy,
         413 => LocalSyncError.tooLarge,
         403 when error.code == 'incorrect_pin' => LocalSyncError.incorrectPin,
+        403 when error.code == 'replayed_request' => LocalSyncError.failed,
         403 => pairing ? LocalSyncError.rejected : LocalSyncError.untrusted,
         _ => LocalSyncError.failed,
       };

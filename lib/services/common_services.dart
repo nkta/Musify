@@ -40,6 +40,9 @@ import 'package:musify/utilities/formatter.dart';
 import 'package:musify/utilities/map_utils.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
+const _autoPickMaxDuration = Duration(minutes: 8);
+const _autoPickMinDuration = Duration(seconds: 30);
+
 List globalSongs = [];
 
 ValueNotifier<List> userLikedSongsList = ValueNotifier<List>(
@@ -225,11 +228,13 @@ Future<List> getRecommendedSongs() async {
 }
 
 Future<List> _getRecommendationsFromRecentlyPlayed() async {
-  final recent = (List.from(
-    userRecentlyPlayed.value,
-  )..shuffle()).take(5).toList();
+  final latest = userRecentlyPlayed.value.take(20).toList();
+  final picks = latest.asMap().entries.toList()..shuffle();
+  final seeds = (picks.take(5).toList()..sort((a, b) => a.key.compareTo(b.key)))
+      .map((entry) => entry.value)
+      .toList();
 
-  return _getRecommendationsFromSeedSongs(recent);
+  return _getRecommendationsFromSeedSongs(seeds);
 }
 
 /// Expands seed songs into related videos and ranks them for home and playlist recommendations.
@@ -240,6 +245,7 @@ Future<List> _getRecommendationsFromSeedSongs(List seedSongs) async {
       .toList();
   if (seeds.isEmpty) return [];
 
+  final seedIds = seeds.map((song) => song['ytid'].toString()).toSet();
   final scores = <String, double>{};
   final songMap = <String, Map>{};
 
@@ -247,16 +253,23 @@ Future<List> _getRecommendationsFromSeedSongs(List seedSongs) async {
     final seedIndex = entry.key;
     final songData = entry.value;
     try {
-      final song = await ytClient.videos.get(songData['ytid']);
-      final related = await ytClient.videos.getRelatedVideos(song) ?? [];
-      for (var i = 0; i < related.length && i < 8; i++) {
-        final s = returnSongLayout(0, related[i]);
-        final id = s['ytid'];
-        final positionWeight = 1.0 - (i / 8);
-        final recencyWeight = 1.0 - (seedIndex / seeds.length);
-        scores[id] = (scores[id] ?? 0) + positionWeight * recencyWeight;
-        songMap[id] = s;
-      }
+      await () async {
+        final song = await ytClient.videos.get(songData['ytid']);
+        final related = await ytClient.videos.getRelatedVideos(song) ?? [];
+        var rank = 0;
+        for (final video in related) {
+          if (rank >= 8) break;
+          if (!_looksLikeSingleSong(video)) continue;
+          final s = returnSongLayout(0, video);
+          final id = s['ytid']?.toString();
+          if (id == null || seedIds.contains(id)) continue;
+          final positionWeight = 1.0 - (rank / 8);
+          final recencyWeight = 1.0 - (seedIndex / seeds.length);
+          scores[id] = (scores[id] ?? 0) + positionWeight * recencyWeight;
+          songMap[id] = s;
+          rank++;
+        }
+      }().timeout(const Duration(seconds: 10));
     } catch (e, st) {
       logger.log(
         'related videos error for ${songData['ytid']}',
@@ -351,9 +364,9 @@ Future<List> _getRecommendationsFromMixedSources() async {
   }
   recommendationSources.add(globalSongs.take(10));
 
-  if (userCustomPlaylists.value.isNotEmpty) {
-    for (final userPlaylist in userCustomPlaylists.value) {
-      final playlistSongs = userPlaylist['list'] as List;
+  for (final userPlaylist in userCustomPlaylists.value) {
+    final playlistSongs = userPlaylist['list'];
+    if (playlistSongs is List) {
       recommendationSources.add(_sampleSeedSongs(playlistSongs, 5));
     }
   }
@@ -366,13 +379,13 @@ Future<void> updateSongLikeStatus(
   bool add, {
   Map? songData,
 }) async {
+  final normalizedSongId = songId?.toString().trim() ?? '';
+  if (normalizedSongId.isEmpty) return;
+
+  final updateToken = ++_songLikeUpdateToken;
+  _latestSongLikeUpdateTokens[normalizedSongId] = updateToken;
+
   try {
-    final normalizedSongId = songId?.toString().trim() ?? '';
-    if (normalizedSongId.isEmpty) return;
-
-    final updateToken = ++_songLikeUpdateToken;
-    _latestSongLikeUpdateTokens[normalizedSongId] = updateToken;
-
     final songToAdd = add
         ? await _resolveSongForLikedStatus(normalizedSongId, songData)
         : null;
@@ -396,8 +409,9 @@ Future<void> updateSongLikeStatus(
       );
     }
 
-    if (_likedSongIdsAreEqual(userLikedSongsList.value, updatedLikedSongs))
+    if (_likedSongIdsAreEqual(userLikedSongsList.value, updatedLikedSongs)) {
       return;
+    }
 
     userLikedSongsList.value = updatedLikedSongs;
     unawaited(
@@ -409,6 +423,12 @@ Future<void> updateSongLikeStatus(
       error: e,
       stackTrace: stackTrace,
     );
+  } finally {
+    // Only the newest request for a song may clear its entry; an older one
+    // that finishes late still sees a different token and is ignored above.
+    if (_latestSongLikeUpdateTokens[normalizedSongId] == updateToken) {
+      _latestSongLikeUpdateTokens.remove(normalizedSongId);
+    }
   }
 }
 
@@ -545,8 +565,7 @@ bool isSongAlreadyOffline(songIdToCheck) {
 
 bool isPlaylistFullyOffline(List songs) {
   if (songs.isEmpty) return false;
-  final offlineIds = userOfflineSongs.value.map((s) => s['ytid']).toSet();
-  return songs.every((s) => offlineIds.contains(s['ytid']));
+  return songs.every((s) => _cachedOfflineSongIds.contains(songYtid(s)));
 }
 
 Map<String, dynamic> getOfflineSongByYtid(String ytid) {
@@ -598,10 +617,21 @@ Future<List<String>> getSearchSuggestions(String query) async {
   return suggestions;
 }
 
-// Throws on network, HTTP and parsing failure instead of swallowing it, so
-// callers that need to tell "confirmed no segments" apart from "failed to
-// fetch" (e.g. the offline cache, which must not persist a false negative)
-// can do so.
+List<Map<String, int>> _mergeSkipSegments(List<Map<String, int>> segments) {
+  final sorted = [...segments]
+    ..sort((a, b) => a['start']!.compareTo(b['start']!));
+  final merged = <Map<String, int>>[];
+  for (final segment in sorted) {
+    if (segment['end']! <= segment['start']!) continue;
+    if (merged.isNotEmpty && segment['start']! <= merged.last['end']!) {
+      merged.last['end'] = max(merged.last['end']!, segment['end']!);
+    } else {
+      merged.add({...segment});
+    }
+  }
+  return merged;
+}
+
 Future<List<Map<String, int>>> _fetchSkipSegments(String id) async {
   final res = await ProxyManager().getProxiedResponse(
     Uri(
@@ -630,14 +660,14 @@ Future<List<Map<String, int>>> _fetchSkipSegments(String id) async {
     throw HttpException('SponsorBlock responded ${res.statusCode} for $id');
   }
 
-  final data = jsonDecode(res.body);
-  final segments = data.map((obj) {
-    return Map.castFrom<String, dynamic, String, int>({
-      'start': obj['segment'].first.toInt(),
-      'end': obj['segment'].last.toInt(),
-    });
-  }).toList();
-  return List.castFrom<dynamic, Map<String, int>>(segments);
+  final data = jsonDecode(res.body) as List;
+  return _mergeSkipSegments([
+    for (final obj in data)
+      {
+        'start': (obj['segment'].first as num).floor(),
+        'end': (obj['segment'].last as num).ceil(),
+      },
+  ]);
 }
 
 Future<List<Map<String, int>>> getSkipSegments(String id) async {
@@ -647,6 +677,14 @@ Future<List<Map<String, int>>> getSkipSegments(String id) async {
     logger.log('Error in getSkipSegments', error: e, stackTrace: stackTrace);
     return [];
   }
+}
+
+bool _looksLikeSingleSong(Video video) {
+  if (video.isLive) return false;
+  final duration = video.duration;
+  // Unknown length: keep it, rather than drop every candidate.
+  if (duration == null) return true;
+  return duration >= _autoPickMinDuration && duration <= _autoPickMaxDuration;
 }
 
 /// The first song related to [songYtId] whose ytid is not in [excludedYtIds].
@@ -659,12 +697,12 @@ Future<Map<String, dynamic>?> getSimilarSong(
     final relatedSongs = await ytClient.videos.getRelatedVideos(song) ?? [];
 
     for (final video in relatedSongs) {
+      if (!_looksLikeSingleSong(video)) continue;
       final candidate = returnSongLayout(0, video);
       if (!excludedYtIds.contains(candidate['ytid']?.toString())) {
         return candidate;
       }
     }
-    logger.log('No new related songs found for $songYtId');
   } catch (e, stackTrace) {
     logger.log(
       'Error while fetching next similar song:',
@@ -717,7 +755,9 @@ void _cacheSelectedAudioStream(String songId, AudioOnlyStreamInfo stream) {
 /// it again. Used when a cached URL turns out to be dead.
 Future<void> invalidateSongStreamCache(String songId) async {
   _selectedAudioStreams.remove(_selectedAudioStreamKey(songId));
-  await deleteData('cache', 'song_${songId}_${audioQualitySetting.value}_url');
+  final cacheKey = 'song_${songId}_${audioQualitySetting.value}_url';
+  await deleteData('cache', cacheKey);
+  await deleteData('cache', '${cacheKey}_date');
 }
 
 /// Fetches the best available audio stream for a song.
@@ -825,14 +865,19 @@ Future<Map<String, dynamic>> getSongDetails(
   }
 }
 
+String? _currentLyricsKey;
+String? _lyricsMissKey;
+DateTime _lyricsMissAt = DateTime.fromMillisecondsSinceEpoch(0);
+
 Lyrics? _lastLyricsResult;
-int _lyricsRequestCounter = 0;
 
 /// Plain-text version of [result] as shown for unsynced lyrics.
 String formatPlainLyrics(Lyrics result) {
-  return '${result.text}\n\n© ${result.source}'
-      .replaceAll(RegExp(r'\n{4}'), '\n\n')
-      .replaceAll(RegExp(r'\n{2}'), '\n');
+  final text = result.text
+      .replaceAll('\r\n', '\n')
+      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+      .trim();
+  return '$text\n\n© ${result.source}';
 }
 
 /// Fetches lyrics for a song, keeping timestamps when the provider has them.
@@ -845,20 +890,29 @@ Future<Lyrics?> getSongLyricsResult(
   if (artist == null) return null;
   final key = '$artist - $title';
   if (lastFetchedLyrics == key) return _lastLyricsResult;
+  if (_lyricsMissKey == key &&
+      DateTime.now().difference(_lyricsMissAt) < const Duration(minutes: 5)) {
+    return null;
+  }
 
   lyrics.value = null;
-  final requestId = ++_lyricsRequestCounter;
+  _currentLyricsKey = key;
   final result = await LyricsManager().fetchLyricsResult(
     TrackInfo(title: title, artist: artist, album: album, duration: duration),
   );
-  if (result == null) return null;
 
-  // Ignore the response if the user already moved on to another song.
-  if (requestId == _lyricsRequestCounter) {
-    _lastLyricsResult = result;
-    lyrics.value = formatPlainLyrics(result);
-    lastFetchedLyrics = key;
+  // The user already moved on to another song: this answer is not for them.
+  if (_currentLyricsKey != key) return null;
+
+  if (result == null) {
+    _lyricsMissKey = key;
+    _lyricsMissAt = DateTime.now();
+    return null;
   }
+
+  _lastLyricsResult = result;
+  lyrics.value = formatPlainLyrics(result);
+  lastFetchedLyrics = key;
   return result;
 }
 
